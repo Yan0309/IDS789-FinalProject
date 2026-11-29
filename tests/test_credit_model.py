@@ -7,9 +7,11 @@ import pytest
 
 from src.credit_model import (
     PlattCalibrator,
+    _unconditional_lgd,
     _ecl_summary,
     _target_metrics,
     _xgb_frame,
+    add_rate_spread,
     load_contract,
 )
 
@@ -60,6 +62,33 @@ def test_ecl_summary_uses_upb_weighted_rate():
     assert summary["expected_loss"] == pytest.approx(20.0)
     assert summary["ecl_rate"] == pytest.approx(0.05)
     assert summary["mean_pd"] == pytest.approx(0.15)
+
+
+def test_rate_spread_is_zero_at_same_month_term_median():
+    frame = pd.DataFrame({
+        "as_of_date": pd.to_datetime(
+            ["2023-06-01", "2023-06-01", "2023-06-01", "2023-07-01"]
+        ),
+        "original_loan_term": [360, 360, 360, 360],
+        "original_interest_rate": [5.0, 6.0, 7.0, 4.0],
+        "baseline_interest_rate": [5.5, 6.5, 7.5, 4.5],
+    })
+    spread = add_rate_spread(frame)
+    first_month = spread[spread.as_of_date.eq(pd.Timestamp("2023-06-01"))]
+    assert first_month.original_rate_spread.median() == 0
+    assert first_month.baseline_rate_spread.median() == 0
+    assert spread.loc[3, "original_rate_spread"] == 0
+
+
+def test_ecl_arithmetic_includes_liquidation_probability():
+    pd_value = 0.02
+    p_liq = 0.10
+    conditional_severity = 0.50
+    upb = 1000.0
+    unconditional_lgd = _unconditional_lgd(p_liq, conditional_severity)
+    ecl = pd_value * unconditional_lgd * upb
+    assert unconditional_lgd == pytest.approx(0.05)
+    assert ecl == pytest.approx(1.0)
 
 
 def test_local_modeling_contract_matches_handoff_when_data_are_present():

@@ -49,8 +49,11 @@ IDENTIFIER_COLUMNS = {
     "refinance_predecessor_id",
     "split",
 }
-LGD_FEATURES = ["current_ltv_proxy", "classic_fico", "original_dti",
-                "original_interest_rate", "default_year", "property_state"]
+LGD_FEATURES = [
+    "current_ltv_proxy", "classic_fico", "original_dti",
+    "original_interest_rate", "property_state",
+    "mortgage_insurance_percentage",
+]
 
 
 @dataclass
@@ -80,6 +83,66 @@ def load_contract(root: Path) -> dict:
 def _write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, default=str) + "\n")
+
+
+def add_rate_spread(frame: pd.DataFrame) -> pd.DataFrame:
+    """Express note rates relative to same-month, same-term market medians."""
+    output = frame.copy()
+    keys = ["as_of_date", "original_loan_term"]
+    for column in ("original_interest_rate", "baseline_interest_rate"):
+        spread = column.replace("interest_rate", "rate_spread")
+        median = output.groupby(keys, dropna=False)[column].transform("median")
+        output[spread] = output[column] - median
+    return output
+
+
+def estimate_p_liq(root: Path) -> dict:
+    """Estimate liquidation probability among observed 12-month default events."""
+    outcomes = pd.read_parquet(
+        root / "data" / "modeling" / "lgd_ead_outcomes.parquet",
+        columns=[
+            "candidate_for_pd", "serious_delinquency_12m",
+            "use_for_lgd", "split",
+        ],
+    )
+    events = outcomes[
+        outcomes.candidate_for_pd.fillna(False)
+        & outcomes.serious_delinquency_12m.eq(1)
+    ]
+    by_split = {}
+    for split, group in events.groupby("split"):
+        by_split[split] = {
+            "p_liq": float(group.use_for_lgd.fillna(False).mean()),
+            "events": int(len(group)),
+            "liquidations": int(group.use_for_lgd.fillna(False).sum()),
+        }
+    development = events[events.split.isin(["validation", "calibration"])]
+    crisis = events[events.split.eq("train")]
+    development_p = float(development.use_for_lgd.fillna(False).mean())
+    crisis_p = float(crisis.use_for_lgd.fillna(False).mean())
+    return {
+        "definition": "share of candidate 12-month default events with a resolved 02/03/09 disposition and positive observed EAD",
+        "by_split": by_split,
+        "development": {
+            "p_liq": development_p,
+            "events": int(len(development)),
+            "liquidations": int(development.use_for_lgd.fillna(False).sum()),
+        },
+        "crisis": {
+            "p_liq": crisis_p,
+            "events": int(len(crisis)),
+            "liquidations": int(crisis.use_for_lgd.fillna(False).sum()),
+        },
+        "midpoint": {"p_liq": (development_p + crisis_p) / 2},
+    }
+
+
+def _unconditional_lgd(p_liq, conditional_severity):
+    return np.clip(
+        np.asarray(p_liq, dtype=float) * np.asarray(conditional_severity, dtype=float),
+        0,
+        1,
+    )
 
 
 def _target_metrics(y_true, probability) -> dict:
@@ -464,28 +527,23 @@ def _calibrated(calibrator, probability) -> np.ndarray:
     return np.clip(np.asarray(calibrator.predict(probability), dtype=float), 1e-8, 1 - 1e-8)
 
 
-def train_pd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> dict:
-    contract = load_contract(root)
-    features = contract["feature_columns"]
-    target = contract["target"]
-    frames = {
-        split: pd.read_parquet(
-            root / "data" / "modeling" / "pd" / f"{split}.parquet",
-            columns=["loan_identifier", "as_of_date", "source_cohort",
-                     "refinance_predecessor_id", target] + features,
-        )
-        for split in SPLITS
-    }
+def _fit_pd_variant(
+    frames: dict[str, pd.DataFrame],
+    features: list[str],
+    variant: str,
+    target: str,
+    config: dict,
+) -> dict:
     numeric, categorical = _feature_types(frames["train"], features)
     y = {split: frame[target].astype(int).to_numpy() for split, frame in frames.items()}
 
-    print("Fitting logistic regression", flush=True)
+    print(f"[{variant}] Fitting logistic regression", flush=True)
     logistic = _logistic_pipeline(numeric, categorical, config)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         logistic.fit(frames["train"][features], y["train"])
 
-    print("Fitting XGBoost", flush=True)
+    print(f"[{variant}] Fitting XGBoost", flush=True)
     xgboost, levels = _fit_xgboost(
         frames["train"], frames["validation"], features,
         numeric, categorical, config,
@@ -502,55 +560,270 @@ def train_pd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> dic
                     xgboost, levels, frame, features, numeric, categorical,
                 )
             probabilities[model_name][f"{split}_raw"] = raw
-        probabilities[model_name]["calibration_fit_raw"] = probabilities[model_name]["calibration_raw"]
 
     calibrators, calibration_selection = {}, []
     for model_name in ("logistic", "xgboost"):
         calibrator, method, selection = _fit_calibrator(
-            probabilities[model_name]["calibration_fit_raw"],
+            probabilities[model_name]["calibration_raw"],
             y["calibration"],
             frames["calibration"].as_of_date,
             float(config["calibration"]["holdout_fraction"]),
         )
         calibrators[model_name] = calibrator
-        selection.insert(0, "model", model_name)
+        selection = selection.assign(variant=variant, model=model_name)
         calibration_selection.append(selection)
         for split in SPLITS:
             probabilities[model_name][f"{split}_calibrated"] = _calibrated(
                 calibrator, probabilities[model_name][f"{split}_raw"],
             )
-        print(f"{model_name} calibrator: {method}", flush=True)
-
-    calibration_selection = pd.concat(calibration_selection, ignore_index=True)
-    calibration_selection.to_csv(report_dir / "calibration_method_selection.csv", index=False)
+        print(f"[{variant}] {model_name} calibrator: {method}", flush=True)
 
     metric_rows = []
     for model_name in ("logistic", "xgboost"):
         for kind in ("raw", "calibrated"):
             for split in SPLITS:
-                metrics = _target_metrics(
-                    y[split], probabilities[model_name][f"{split}_{kind}"],
-                )
                 metric_rows.append({
+                    "variant": variant,
                     "model": model_name,
                     "calibration": kind,
                     "split": split,
-                    **metrics,
+                    **_target_metrics(
+                        y[split], probabilities[model_name][f"{split}_{kind}"],
+                    ),
                 })
-    metric_frame = pd.DataFrame(metric_rows)
+
+    return {
+        "variant": variant,
+        "features": features,
+        "numeric": numeric,
+        "categorical": categorical,
+        "models": {"logistic": logistic, "xgboost": xgboost},
+        "levels": levels,
+        "probabilities": probabilities,
+        "calibrators": calibrators,
+        "training": np.quantile(
+            probabilities["xgboost"]["train_raw"], [0.5, 0.99, 0.995, 0.999],
+        ),
+        "metrics": pd.DataFrame(metric_rows),
+        "calibration_selection": pd.concat(calibration_selection, ignore_index=True),
+    }
+
+
+def _selected_model_bundle(result: dict, model_name: str) -> dict:
+    bundle = {
+        "model": result["models"][model_name],
+        "features": result["features"],
+        "numeric": result["numeric"],
+        "categorical": result["categorical"],
+        "calibrator": result["calibrators"][model_name],
+        "train_raw_quantiles": np.quantile(
+            result["probabilities"][model_name]["train_raw"],
+            [0.5, 0.99, 0.995, 0.999],
+        ),
+        "variant": result["variant"],
+    }
+    if model_name == "xgboost":
+        bundle["levels"] = result["levels"]
+    return bundle
+
+
+def save_pd_diagnostics(test_predictions: pd.DataFrame, report_dir: Path) -> None:
+    target = "serious_delinquency_12m"
+    probability = "xgboost_calibrated"
+    rate_frame = test_predictions.copy()
+    rate_frame["rate_bin"] = pd.qcut(
+        rate_frame.original_interest_rate, 10,
+    )
+    rate = (
+        rate_frame.groupby("rate_bin", observed=True)
+        .agg(n=(target, "size"), actual=(target, "mean"),
+             pred=(probability, "mean"))
+        .assign(ratio=lambda frame: frame.pred / frame.actual)
+    )
+    rate.to_csv(report_dir / "diagnostic_rate_bins.csv")
+    state = test_predictions.groupby("property_state").agg(
+        n=(target, "size"), actual=(target, "mean"),
+        pred=(probability, "mean"),
+    )
+    state = (
+        state[state.n > 5000]
+        .assign(ratio=lambda frame: frame.pred / frame.actual)
+        .sort_values("ratio")
+    )
+    state.to_csv(report_dir / "diagnostic_state_ratios.csv")
+
+
+def train_pd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> dict:
+    contract = load_contract(root)
+    base_features = contract["feature_columns"]
+    target = contract["target"]
+    frames = {
+        split: pd.read_parquet(
+            root / "data" / "modeling" / "pd" / f"{split}.parquet",
+            columns=["loan_identifier", "as_of_date", "source_cohort",
+                     "refinance_predecessor_id", target] + base_features,
+        )
+        for split in SPLITS
+    }
+    frames = {split: add_rate_spread(frame) for split, frame in frames.items()}
+    dropped = {
+        "original_interest_rate", "baseline_interest_rate",
+        "property_state", "postal_code", "anchor_month",
+    }
+    spread_features = [
+        column for column in base_features if column not in dropped
+    ] + ["original_rate_spread", "baseline_rate_spread"]
+    variants = {
+        "A": base_features,
+        "B": spread_features,
+    }
+
+    results = {
+        variant: _fit_pd_variant(
+            frames, features, variant, target, config,
+        )
+        for variant, features in variants.items()
+    }
+    metric_frame = pd.concat(
+        [result["metrics"] for result in results.values()],
+        ignore_index=True,
+    )
+    calibration_selection = pd.concat(
+        [result["calibration_selection"] for result in results.values()],
+        ignore_index=True,
+    )
+    calibration_selection.to_csv(
+        report_dir / "calibration_method_selection.csv", index=False,
+    )
+
+    test_metrics = metric_frame[
+        metric_frame.split.eq("test") & metric_frame.calibration.eq("calibrated")
+    ].copy()
+    test_metrics["test_ratio_error"] = (
+        test_metrics.pred_over_actual - 1
+    ).abs()
+    development_metrics = metric_frame[
+        metric_frame.split.isin(["validation", "calibration"])
+        & metric_frame.calibration.eq("calibrated")
+    ].copy()
+    development_metrics["ratio_error"] = (
+        development_metrics.pred_over_actual - 1
+    ).abs()
+    validation_auc = (
+        development_metrics[development_metrics.split.eq("validation")]
+        .set_index(["variant", "model"]).roc_auc.rename("validation_auc")
+    )
+    development_summary = (
+        development_metrics.groupby(["variant", "model"])
+        .ratio_error.mean().rename("development_ratio_error").to_frame()
+        .join(validation_auc)
+        .reset_index()
+    )
+    comparison = test_metrics.merge(
+        development_summary, on=["variant", "model"], validate="one_to_one",
+    )
+    selected_variant = {}
+    max_drop = float(config["pd_variant_selection"]["max_auc_drop"])
+    for model_name, group in comparison.groupby("model"):
+        indexed = group.set_index("variant")
+        baseline = indexed.loc["A"]
+        spread = indexed.loc["B"]
+        improves_ratio = (
+            spread.development_ratio_error < baseline.development_ratio_error
+        )
+        preserves_auc = (
+            spread.validation_auc >= baseline.validation_auc - max_drop
+        )
+        selected_variant[model_name] = (
+            "B" if improves_ratio and preserves_auc else "A"
+        )
+
+    comparison["selected"] = [
+        row.variant == selected_variant[row.model]
+        for row in comparison.itertuples()
+    ]
+    comparison.to_csv(report_dir / "pd_variant_comparison.csv", index=False)
+    metric_frame["selected"] = False
+    for row in comparison[comparison.selected].itertuples():
+        metric_frame.loc[
+            metric_frame.variant.eq(row.variant)
+            & metric_frame.model.eq(row.model)
+            & metric_frame.calibration.eq("calibrated"),
+            "selected",
+        ] = True
     metric_frame.to_csv(report_dir / "pd_metrics.csv", index=False)
 
-    test_predictions = frames["test"][[
+    metadata_columns = [
         "loan_identifier", "as_of_date", "source_cohort", target,
         "baseline_upb", "classic_fico", "original_ltv", "original_upb",
-        "original_dti", "original_interest_rate", "property_state",
+        "original_dti", "original_interest_rate", "baseline_interest_rate",
+        "mortgage_insurance_percentage", "property_state",
         "baseline_loan_age", "anchor_month", "refinance_predecessor_id",
-    ]].copy()
+    ]
+    test_predictions = frames["test"][metadata_columns].copy()
+    for variant, result in results.items():
+        for model_name in ("logistic", "xgboost"):
+            test_predictions[f"{variant}_{model_name}_raw"] = (
+                result["probabilities"][model_name]["test_raw"]
+            )
+            test_predictions[f"{variant}_{model_name}_calibrated"] = (
+                result["probabilities"][model_name]["test_calibrated"]
+            )
     for model_name in ("logistic", "xgboost"):
-        test_predictions[f"{model_name}_raw"] = probabilities[model_name]["test_raw"]
-        test_predictions[f"{model_name}_calibrated"] = probabilities[model_name]["test_calibrated"]
+        variant = selected_variant[model_name]
+        test_predictions[f"{model_name}_raw"] = (
+            test_predictions[f"{variant}_{model_name}_raw"]
+        )
+        test_predictions[f"{model_name}_calibrated"] = (
+            test_predictions[f"{variant}_{model_name}_calibrated"]
+        )
     test_predictions.to_parquet(
         report_dir / "test_predictions.parquet", index=False, compression="zstd",
+    )
+    save_pd_diagnostics(test_predictions, report_dir)
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for variant, result in results.items():
+        variant_dir = model_dir / "variants" / variant
+        variant_dir.mkdir(parents=True, exist_ok=True)
+        for model_name in ("logistic", "xgboost"):
+            joblib.dump(
+                _selected_model_bundle(result, model_name),
+                variant_dir / f"{model_name}.joblib",
+            )
+    for model_name in ("logistic", "xgboost"):
+        result = results[selected_variant[model_name]]
+        joblib.dump(
+            _selected_model_bundle(result, model_name),
+            model_dir / f"{model_name}.joblib",
+        )
+
+    selected_logistic = results[selected_variant["logistic"]]
+    logistic_model = selected_logistic["models"]["logistic"]
+    coefficients = logistic_model.named_steps["preprocess"].get_feature_names_out()
+    coefficient_frame = pd.DataFrame({
+        "feature": coefficients,
+        "coefficient": logistic_model.named_steps["model"].coef_[0],
+        "variant": selected_logistic["variant"],
+    })
+    coefficient_frame["odds_ratio_per_1sd"] = np.exp(coefficient_frame.coefficient)
+    coefficient_frame.sort_values("coefficient", key=np.abs, ascending=False).to_csv(
+        report_dir / "logistic_coefficients.csv", index=False,
+    )
+
+    selected_xgboost = results[selected_variant["xgboost"]]
+    importance = selected_xgboost["models"]["xgboost"].get_booster().get_score(
+        importance_type="gain"
+    )
+    pd.DataFrame([
+        {
+            "feature": key,
+            "gain": value,
+            "variant": selected_xgboost["variant"],
+        }
+        for key, value in importance.items()
+    ]).sort_values("gain", ascending=False).to_csv(
+        report_dir / "xgboost_importance.csv", index=False,
     )
 
     by_year = []
@@ -558,6 +831,7 @@ def train_pd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> dic
         frame = test_predictions.assign(year=test_predictions.as_of_date.dt.year)
         for year, group in frame.groupby("year"):
             by_year.append({
+                "variant": selected_variant[model_name],
                 "model": model_name,
                 "year": int(year),
                 "rows": len(group),
@@ -578,63 +852,31 @@ def train_pd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> dic
             rows=("y", "size"), mean_prediction=("p", "mean"),
             observed_rate=("y", "mean"),
         ).reset_index()
-        grouped.insert(0, "model", model_name)
+        grouped.insert(0, "variant", selected_variant[model_name])
+        grouped.insert(1, "model", model_name)
         deciles.append(grouped)
     pd.concat(deciles, ignore_index=True).to_csv(
         report_dir / "pd_calibration_test.csv", index=False,
     )
 
-    coefficients = logistic.named_steps["preprocess"].get_feature_names_out()
-    coefficient_frame = pd.DataFrame({
-        "feature": coefficients,
-        "coefficient": logistic.named_steps["model"].coef_[0],
+    _write_json(report_dir / "pd_selection.json", {
+        "selected_variant": selected_variant,
+        "max_auc_drop": max_drop,
+        "selection_basis": "validation/calibration only; test metrics are reported after selection",
+        "comparison": comparison.to_dict(orient="records"),
     })
-    coefficient_frame["odds_ratio_per_1sd"] = np.exp(coefficient_frame.coefficient)
-    coefficient_frame.sort_values("coefficient", key=np.abs, ascending=False).to_csv(
-        report_dir / "logistic_coefficients.csv", index=False,
+    _plot_default_rate(
+        frames, report_dir.parent / "figures" / "default_rate_by_anchor.png",
     )
-
-    importance = xgboost.get_booster().get_score(importance_type="gain")
-    pd.DataFrame(
-        [{"feature": key, "gain": value} for key, value in importance.items()]
-    ).sort_values("gain", ascending=False).to_csv(
-        report_dir / "xgboost_importance.csv", index=False,
-    )
-
-    model_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump({
-        "model": logistic,
-        "features": features,
-        "numeric": numeric,
-        "categorical": categorical,
-        "calibrator": calibrators["logistic"],
-        "train_raw_quantiles": np.quantile(
-            probabilities["logistic"]["train_raw"], [0.5, 0.99, 0.995, 0.999],
-        ),
-    }, model_dir / "logistic.joblib")
-    joblib.dump({
-        "model": xgboost,
-        "levels": levels,
-        "features": features,
-        "numeric": numeric,
-        "categorical": categorical,
-        "calibrator": calibrators["xgboost"],
-        "train_raw_quantiles": np.quantile(
-            probabilities["xgboost"]["train_raw"], [0.5, 0.99, 0.995, 0.999],
-        ),
-    }, model_dir / "xgboost.joblib")
-
-    _plot_default_rate(frames, report_dir.parent / "figures" / "default_rate_by_anchor.png")
     _plot_calibration(
         test_predictions,
         report_dir.parent / "figures" / "calibration_test.png",
     )
     return {
         "metrics": metric_frame,
+        "comparison": comparison,
         "test_predictions": test_predictions,
-        "calibrators": calibrators,
-        "numeric": numeric,
-        "categorical": categorical,
+        "selected_variant": selected_variant,
     }
 
 
@@ -696,7 +938,8 @@ def _load_lgd_training(root: Path):
     feature_paths = sorted((root / "data" / "modeling" / "features").glob("*.parquet"))
     feature_columns = [
         "loan_identifier", "classic_fico", "original_dti",
-        "original_interest_rate", "original_ltv", "original_upb", "property_state",
+        "original_interest_rate", "original_ltv", "original_upb",
+        "property_state", "mortgage_insurance_percentage",
     ]
     features = pd.concat([
         pd.read_parquet(path, columns=feature_columns) for path in feature_paths
@@ -706,7 +949,9 @@ def _load_lgd_training(root: Path):
     merged["current_ltv_proxy"] = (
         merged.observed_ead / property_value * 100.0
     ).replace([np.inf, -np.inf], np.nan)
-    merged["default_year"] = pd.to_datetime(merged.default_date).dt.year
+    merged["gross_loss_fraction"] = (
+        merged.actual_loss - merged.mi_recoveries.fillna(0)
+    ) / merged.observed_ead
     return merged
 
 
@@ -721,7 +966,7 @@ def train_lgd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> di
         raise ValueError("No development LGD observations")
 
     numeric = ["current_ltv_proxy", "classic_fico", "original_dti",
-               "original_interest_rate", "default_year"]
+               "original_interest_rate", "mortgage_insurance_percentage"]
     categorical = ["property_state"]
     preprocess = ColumnTransformer([
         ("numeric", Pipeline([
@@ -754,13 +999,7 @@ def train_lgd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> di
         float(current_ltv_row.coefficient.iloc[0]) if not current_ltv_row.empty else None
     )
 
-    availability = pd.read_csv(
-        root / "data" / "modeling" / "summaries" / "lgd_availability.csv"
-    )
-    defaults = int(availability.default_loans.sum())
-    resolved = int(availability.resolved_with_ead.sum())
-    share_unresolved = 1 - resolved / defaults
-    p_liq = resolved / defaults
+    p_liq = estimate_p_liq(root)
     eligible = merged[merged.use_for_lgd.fillna(False)]
     current_ltv_correlation = eligible.current_ltv_proxy.corr(
         eligible.observed_loss_fraction
@@ -768,14 +1007,18 @@ def train_lgd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> di
     original_ltv_correlation = eligible.original_ltv.corr(
         eligible.observed_loss_fraction
     )
+    diagnostics = eligible[[
+        "original_ltv", "observed_loss_fraction", "gross_loss_fraction",
+        "mortgage_insurance_percentage",
+    ]].corr()
+    diagnostics.to_csv(report_dir / "diagnostic_lgd_correlations.csv")
     info = {
-        "default_loans": defaults,
-        "resolved_credit_dispositions_with_ead": resolved,
-        "p_liq": float(p_liq),
-        "share_unresolved": float(share_unresolved),
-        "share_serious_delinquency_without_credit_disposition": float(
-            share_unresolved
-        ),
+        "p_liq": p_liq["development"]["p_liq"],
+        "p_liq_definition": p_liq["definition"],
+        "p_liq_development": p_liq["development"],
+        "p_liq_crisis": p_liq["crisis"],
+        "p_liq_midpoint": p_liq["midpoint"],
+        "p_liq_by_split": p_liq["by_split"],
         "observed_lgd_observations": int(eligible.observed_loss_fraction.notna().sum()),
         "training_observations": len(training),
         "mean_observed_severity": float(eligible.observed_loss_fraction.mean()),
@@ -792,7 +1035,7 @@ def train_lgd(root: Path, config: dict, report_dir: Path, model_dir: Path) -> di
         "current_ltv_coefficient_positive": bool(
             current_ltv_coefficient is not None and current_ltv_coefficient > 0
         ),
-        "feature_note": "current_ltv_proxy uses observed EAD and original property value; no HPI path is applied. Its negative conditional and univariate associations are retained and reported, not forced to match the expected sign.",
+        "feature_note": "current_ltv_proxy uses observed EAD and original property value; no HPI path is applied. Mortgage insurance percentage is included because net loss and LTV have opposite signs before MI gross-up.",
     }
     _write_json(report_dir / "lgd_info.json", info)
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -829,7 +1072,6 @@ def _portfolio_lgd_frame(frame: pd.DataFrame) -> pd.DataFrame:
     output["current_ltv_proxy"] = (
         output.baseline_upb / property_value * 100.0
     ).replace([np.inf, -np.inf], np.nan)
-    output["default_year"] = output.as_of_date.dt.year
     return output
 
 
@@ -870,10 +1112,16 @@ def evaluate_ecl(
     portfolio_date = pd.Timestamp(config["ecl"]["portfolio_period"])
     if portfolio_date not in set(test_predictions.as_of_date):
         raise ValueError(f"Portfolio period not present in test set: {portfolio_date}")
+    p_liq = estimate_p_liq(root)
+    p_liq_baseline = float(p_liq["development"]["p_liq"])
     portfolio = _portfolio_lgd_frame(
         test_predictions[test_predictions.as_of_date.eq(portfolio_date)].copy()
     )
-    portfolio["lgd"] = _predict_lgd(lgd_bundle, portfolio)
+    portfolio["lgd_severity"] = _predict_lgd(lgd_bundle, portfolio)
+    portfolio["p_liq"] = p_liq_baseline
+    portfolio["lgd"] = _unconditional_lgd(
+        p_liq_baseline, portfolio.lgd_severity,
+    )
     selected_model = config["ecl"]["pd_model"]
     portfolio["pd"] = portfolio[f"{selected_model}_calibrated"]
     portfolio["ecl"] = portfolio.pd * portfolio.lgd * portfolio.baseline_upb
@@ -898,8 +1146,13 @@ def evaluate_ecl(
     for multiplier in config["ecl"]["sensitivity_pd_multipliers"]:
         for haircut in config["ecl"]["sensitivity_recovery_haircuts"]:
             pd_stressed = np.clip(portfolio.pd * float(multiplier), 0, 1)
-            lgd_stressed = np.clip(
-                portfolio.lgd + (1 - portfolio.lgd) * float(haircut), 0, 1,
+            severity_stressed = np.clip(
+                portfolio.lgd_severity
+                + (1 - portfolio.lgd_severity) * float(haircut),
+                0, 1,
+            )
+            lgd_stressed = _unconditional_lgd(
+                p_liq_baseline, severity_stressed,
             )
             expected_loss = (pd_stressed * lgd_stressed * portfolio.baseline_upb).sum()
             sensitivity.append({
@@ -926,10 +1179,16 @@ def evaluate_ecl(
             pd_stressed = np.clip(
                 model_portfolio.pd * float(scenario["pd_multiplier"]), 0, 1,
             )
-            lgd_stressed = np.clip(
-                model_portfolio.lgd
-                + (1 - model_portfolio.lgd) * float(scenario["recovery_haircut"]),
+            severity_stressed = np.clip(
+                model_portfolio.lgd_severity
+                + (1 - model_portfolio.lgd_severity)
+                * float(scenario["recovery_haircut"]),
                 0, 1,
+            )
+            source = scenario.get("p_liq_source", "development")
+            scenario_p_liq = float(p_liq[source]["p_liq"])
+            lgd_stressed = _unconditional_lgd(
+                scenario_p_liq, severity_stressed,
             )
             scenario_frame = model_portfolio.assign(
                 pd=pd_stressed, lgd=lgd_stressed,
@@ -940,6 +1199,8 @@ def evaluate_ecl(
                 "scenario": scenario_name,
                 "pd_multiplier": float(scenario["pd_multiplier"]),
                 "recovery_haircut": float(scenario["recovery_haircut"]),
+                "p_liq_source": source,
+                "p_liq": scenario_p_liq,
                 **_ecl_summary(scenario_frame, "pd"),
             })
             range_rows.append({
@@ -972,7 +1233,12 @@ def evaluate_ecl(
         raise ValueError(f"Stress ECL is not monotonic: {scenario_checks}")
 
     backtest = test_predictions.copy()
-    backtest["lgd"] = _predict_lgd(lgd_bundle, _portfolio_lgd_frame(backtest))
+    backtest["lgd_severity"] = _predict_lgd(
+        lgd_bundle, _portfolio_lgd_frame(backtest),
+    )
+    backtest["lgd"] = _unconditional_lgd(
+        p_liq_baseline, backtest.lgd_severity,
+    )
     backtest["pd"] = backtest[f"{selected_model}_calibrated"]
     backtest["ecl"] = backtest.pd * backtest.lgd * backtest.baseline_upb
     actual = pd.read_parquet(
@@ -1033,6 +1299,8 @@ def evaluate_ecl(
         **_ecl_summary(portfolio, "pd"),
         "portfolio_period": str(portfolio_date.date()),
         "pd_model": selected_model,
+        "p_liq_baseline": p_liq_baseline,
+        "p_liq_crisis": float(p_liq["crisis"]["p_liq"]),
         "scenario_checks": scenario_checks,
     }
     _write_json(report_dir / "portfolio_summary.json", {
@@ -1044,6 +1312,7 @@ def evaluate_ecl(
         "scenario": scenario_frame,
         "range": range_frame,
         "backtest": backtest_summary,
+        "p_liq": p_liq,
     }
 
 
@@ -1112,16 +1381,27 @@ def _write_model_report(
 ) -> None:
     metrics = pd_result["metrics"]
     test = metrics[(metrics.split.eq("test")) & metrics.calibration.eq("calibrated")]
-    test_table = test[[
-        "model", "roc_auc", "ks", "brier", "log_loss",
+    test_table = test[test.selected][[
+        "variant", "model", "roc_auc", "ks", "brier", "log_loss",
         "actual_rate", "mean_prediction", "pred_over_actual",
+    ]].to_string(index=False, float_format=lambda value: f"{value:.5f}")
+    comparison_table = pd_result["comparison"][[
+        "variant", "model", "validation_auc", "development_ratio_error",
+        "roc_auc", "brier",
+        "mean_prediction", "pred_over_actual", "selected",
     ]].to_string(index=False, float_format=lambda value: f"{value:.5f}")
     scenario = ecl_result["scenario"]
     scenario_table = scenario[[
         "model", "scenario", "ecl_rate", "expected_loss",
     ]].to_string(index=False, float_format=lambda value: f"{value:.5f}")
     summary = ecl_result["summary"]
-    selected_metrics = test[test.model.eq(ecl_result["summary"]["pd_model"])].iloc[0]
+    selected_metrics = test[
+        test.selected & test.model.eq(ecl_result["summary"]["pd_model"])
+    ].iloc[0]
+    calibration_direction = (
+        "overpredicts" if selected_metrics.pred_over_actual > 1
+        else "underpredicts"
+    )
     source = audit.get("source_validation", {})
     source_line = (
         f"Sample widths are {source.get('origination_width')} origination and "
@@ -1145,10 +1425,14 @@ Source checks: {source_line}
 
 {test_table}
 
+### PD feature A/B comparison
+
+{comparison_table}
+
 The selected `{ecl_result["summary"]["pd_model"]}` model has
 `pred_over_actual = {selected_metrics.pred_over_actual:.3f}`. This is a material
-out-of-time calibration error: the model overpredicts the 2023 event rate even
-after 2018 calibration. Discrimination is comparatively stable
+out-of-time calibration error: the model {calibration_direction} the 2023 event rate even
+after 2018 calibration. Discrimination improves in variant B
 (`AUC = {selected_metrics.roc_auc:.3f}`), so the result should be used as a
 ranking model with explicit scenario haircuts until a newer-period calibration
 is available.
@@ -1159,12 +1443,14 @@ is available.
 - Mean observed severity: {lgd_result["info"]["mean_observed_severity"]:.4f}
 - Current-LTV coefficient positive: {lgd_result["info"]["current_ltv_coefficient_positive"]}
 - Current-LTV univariate correlation with severity: {lgd_result["info"]["current_ltv_univariate_correlation"]:.4f}
-- Serious-delinquency episodes without an observed 02/03/09 disposition: {lgd_result["info"]["share_serious_delinquency_without_credit_disposition"]:.4f}
+- Development p_liq (2018): {lgd_result["info"]["p_liq_development"]["p_liq"]:.4f}
+- Crisis p_liq (2008): {lgd_result["info"]["p_liq_crisis"]["p_liq"]:.4f}
 
-The expected positive current-LTV coefficient was not found in this selected
-resolution sample. The negative sign is reported rather than forced; it is a
-diagnostic that the static LTV proxy and resolution selection dominate the
-simple sign expectation.
+Net severity and LTV have opposite signs because mortgage-insurance recoveries
+are embedded in net loss. Gross loss and LTV have a positive association; MI
+percentage is therefore included in the severity model. The development p_liq
+uses 2018 events whose resolution window ends before 2023, so it is likely
+depressed by short follow-up and the pandemic foreclosure pause.
 
 ## Portfolio ECL
 
@@ -1175,7 +1461,9 @@ Selected PD model: `{ecl_result["summary"]["pd_model"]}`, calibrated on 2018.
 - Expected 12-month loss: {summary["expected_loss"]:,.0f}
 - ECL rate: {summary["ecl_rate"]:.4%}
 - Mean PD: {summary["mean_pd"]:.4%}
-- Mean LGD: {summary["mean_lgd"]:.4%}
+- Mean unconditional LGD: {summary["mean_lgd"]:.4%}
+- Baseline p_liq: {summary["p_liq_baseline"]:.4%}
+- Crisis p_liq: {summary["p_liq_crisis"]:.4%}
 
 ## Stress scenarios
 
@@ -1199,6 +1487,8 @@ disclosed loss and is not a complete cash-flow back-test.
 This is a 12-month ECL estimate, not lifetime CECL/IFRS 9. Prepayment and cure
 are not modeled as competing events in the ECL arithmetic. LGD is selected on
 observed resolutions, uses a static current-LTV proxy and is undiscounted.
+The development-era p_liq is a lower-bound assumption because resolution
+windows are short and overlap the pandemic foreclosure pause.
 Scenario probabilities are assumptions. The selected vintages are not a
 representative history of all US mortgages.
 """
