@@ -1,12 +1,12 @@
 # From Probability of Default to Expected Credit Loss
 
-Start with [`notebooks/02_modeling_data_handoff.ipynb`](notebooks/02_modeling_data_handoff.ipynb). It inspects the complete selected vintages and demonstrates loading predictors, labels, chronological partitions and separate loss outcomes. No model has been trained; the teammate can begin logistic regression, boosted trees and probability calibration from these tables.
+Start with [`notebooks/02_modeling_data_handoff.ipynb`](notebooks/02_modeling_data_handoff.ipynb). It inspects the complete selected vintages and demonstrates loading predictors, labels, chronological partitions and separate loss outcomes. The repository now also contains a reproducible PD, LGD, ECL and stress-testing layer in `src/credit_model.py`.
 
 ## Data and scope
 
 The selected data are **all loans in the Freddie Mac Standard full annual archives for 2008, 2018 and 2023**, with all four quarters per year. Release 48 provides performance through June 2026. The three original ZIPs total **2,222,760,646 bytes (2.223 GB)**. Raw text stays compressed; cleaning streams nested quarterly ZIPs into Parquet. The 10 GB limit applies to all project data, including the earlier sample investigation, references, cleaned outputs, modeling outputs and temporary processing files.
 
-**Completed:** 3,450,330 mortgages, 145,530,992 monthly records and 3,089,278 eligible labeled examples. All project data occupy approximately **6.03 GB**; the portable modeling folder is approximately **108.5 MB**. All 12 quarters passed uniqueness/key/linkage checks. **69 tests passed**, and the handoff notebook executed successfully.
+**Completed:** 3,450,330 mortgages, 145,530,992 monthly records and 3,089,278 eligible labeled examples. All project data occupy approximately **6.03 GB**; the portable modeling folder is approximately **108.5 MB**. All 12 quarters passed uniqueness/key/linkage checks. The original data pipeline has 69 focused tests; the modeling layer brings the repository total to **76 passing tests**.
 
 | Ready partition | Loans | 12-month events |
 |---|---:|---:|
@@ -31,6 +31,58 @@ python3 -m venv .venv
 ```
 
 Python 3.12 was used. On the current machine the existing environment is one folder above the repository: `../.venv/bin/python`.
+
+The portable handoff in `~/Downloads/data_files.zip` has been extracted into
+`data/modeling/` and the processed summary files. Run the complete modeling
+pipeline from the repository root:
+
+```bash
+.venv/bin/python -m src.credit_model all --force
+.venv/bin/python -m pytest -q
+```
+
+The command audits the source sample, trains logistic and XGBoost PD models,
+fits calibration only on the calibration partition, fits LGD only on development
+resolutions, evaluates the 2023 test set, and writes:
+
+| Output | Contents |
+|---|---|
+| `reports/tables/pd_metrics.csv` | Raw and calibrated AUC, KS, Brier, log loss and calibration ratios |
+| `reports/tables/stress_scenarios.csv` | Baseline, adverse and severe ECL |
+| `reports/tables/sensitivity_grid_bps.csv` | PD multiplier and recovery haircut grid |
+| `reports/tables/modeling_report.md` | Concise results and limitations |
+| `reports/figures/` | Default rate, calibration, ECL bands, scenario and sensitivity figures |
+| `models/pd/`, `models/lgd/` | Frozen estimators used for the test and ECL calculations |
+
+The first 2023 diagnostic showed that interest-rate levels and geography drove
+material overprediction: the highest rate bins had `pred/actual` near 2.2-2.6,
+and Florida reached 3.64. Variant B replaces note-rate levels with same-month,
+same-term rate spreads and removes state, postal code and anchor month from PD:
+
+| Variant | Model | AUC | KS | Brier | Mean PD / observed |
+|---|---|---:|---:|---:|---:|
+| A | logistic | 0.723 | 0.321 | 0.00670 | 2.74x |
+| A | XGBoost | 0.722 | 0.333 | 0.00672 | 1.91x |
+| B | logistic | 0.696 | 0.284 | 0.00632 | 0.65x |
+| B | XGBoost | 0.744 | 0.387 | 0.00632 | 0.56x |
+
+Variant B is selected for XGBoost because AUC improves and the absolute
+calibration error falls, but it now underpredicts. Logistic remains on variant A
+because its AUC loss exceeds the configured 0.01 tolerance. The selected
+XGBoost model therefore has materially better ranking but still requires
+recalibration before probability-level use.
+
+The LGD revision adds mortgage-insurance percentage and removes `default_year`.
+Gross loss and LTV have a positive correlation of 0.061, whereas net severity
+and LTV remain negative at -0.166 because MI recoveries are embedded in net
+loss. With MI included, the conditional current-LTV coefficient turns positive
+at `+0.0368`. ECL now uses `PD × P(liquidation | default) × conditional severity
+× UPB`. Development `p_liq` is 10.93%; the 2008 crisis `p_liq` is 42.26%.
+
+At the 2023-06 portfolio date, selected XGBoost baseline 12-month ECL is
+`0.0269%` of UPB, rising to `0.1052%` under adverse and `0.2971%` under severe.
+The development `p_liq` is a lower-bound assumption because its outcome window
+is short and overlaps the pandemic foreclosure pause.
 
 For model development, transfer the repository and **`data/modeling/`**, retaining their relative paths. The data are excluded from Git, so cloning the code alone does not include the training tables. The full `data/processed/full_population/` directory is needed to run every inspection cell or study monthly histories. Add `data/raw_full/` for complete reproduction. Source documentation and integrity manifests are in `data/reference/`. Follow Freddie Mac's access and usage terms when arranging access for collaborators; no upload or external sharing has been performed here.
 
