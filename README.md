@@ -71,6 +71,295 @@ calibration error falls, but it now underpredicts. Logistic remains on variant A
 because its AUC loss exceeds the configured 0.01 tolerance. The selected
 XGBoost model therefore has materially better ranking but still requires
 recalibration before probability-level use.
+### Temporal PD Recalibration
+
+#### Motivation
+
+The selected Variant B XGBoost model achieves an out-of-time ROC AUC of 0.7441 but substantially underpredicts the 2023 observed serious-delinquency rate. The original 2018 Platt calibration produces a predicted-to-observed ratio of 0.5609, representing approximately 44% underprediction.
+
+To address this limitation, we conducted:
+
+- Historical calibration diagnostics.
+- Population and feature drift analysis.
+- Sample-based temporal recalibration.
+- Full-population temporal recalibration.
+- Statistical and segment-level validation.
+- ECL and stress scenario impact analysis.
+
+The objective is to improve probability estimation while preserving the original model's discrimination and chronological data partitions.
+
+#### Additional 2021 Calibration Data
+
+The Freddie Mac 2021 Standard annual sample and full annual dataset were introduced as separate calibration experiments.
+
+| Description | 2021 Sample | 2021 Full Data |
+| --- | ---: | ---: |
+| Eligible labeled loans | 43,676 | 3,619,888 |
+| Observed serious-delinquency events | 173 | 15,274 |
+| Observed event rate | 0.3961% | 0.4219% |
+
+The full 2021 dataset provides approximately 83 times more eligible loans and 88 times more observed events than the sample-based experiment.
+
+The original cleaning rules, feature definitions, entry eligibility requirements, and 12-month serious-delinquency target were retained. Calibration outcome windows end before January 2023.
+
+The original training, validation, calibration, and test partitions remain unchanged. The trained Variant B XGBoost estimator was frozen throughout both experiments.
+
+The sample and full datasets were evaluated separately rather than pooled because their loan populations may overlap.
+
+#### Storage-Efficient Full-Data Processing
+
+The original 2021 annual archive occupies approximately 3.2 GiB. To accommodate limited storage, the dataset was processed using:
+
+- Direct reading of nested quarterly ZIP archives.
+- Chunk-based origination and performance processing.
+- Quarterly temporary Parquet files.
+- Storage-budget checks.
+- Retention of necessary baseline predictors and outcome history.
+- Calendar-based 12-month target construction.
+- Removal of temporary processing files.
+- Zstandard-compressed Parquet output.
+
+The resulting calibration dataset contains one row per eligible labeled loan.
+
+| Dataset | Size |
+| --- | ---: |
+| Original compressed 2021 archive | Approximately 3.2 GiB |
+| Compact calibration Parquet | 43 MiB |
+| Approximate storage reduction | 98.7% |
+
+The compact dataset is stored locally at:
+
+`data/recalibration_2021/calibration_2021.parquet`
+
+Rate-spread features for the full-data experiment use month and loan-term medians calculated across the eligible 2021 population.
+
+Loan-level datasets remain outside Git, consistent with the existing project data-management approach and applicable Freddie Mac data usage terms.
+
+#### Calibration Methods
+
+Two alternative calibration methods were evaluated using both the sample and full 2021 datasets:
+
+- **Intercept-only recalibration:** Adjusts the existing calibrated PD log-odds while preserving the original calibration slope.
+- **Platt recalibration:** Re-estimates the calibration intercept and slope using raw XGBoost predictions and observed 2021 outcomes.
+
+Neither method retrains the underlying XGBoost estimator or uses 2023 outcome labels for fitting.
+
+#### Retrospective Test Results
+
+Evaluation uses the existing 2023 vintage test population of 871,192 eligible loans and 5,549 observed serious-delinquency events.
+
+| Metric | Original 2018 Platt | Sample 2021 Intercept-only | Sample 2021 Platt | Full 2021 Intercept-only | Full 2021 Platt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Actual event rate | 0.6369% | 0.6369% | 0.6369% | 0.6369% | 0.6369% |
+| Mean predicted PD | 0.3572% | 0.6174% | 0.5792% | 0.6715% | 0.6421% |
+| Expected events | 3,112 | 5,379 | 5,046 | 5,850 | 5,594 |
+| Predicted/actual ratio | 0.5609 | 0.9693 | 0.9094 | 1.0543 | 1.0080 |
+| Absolute relative prediction error | 43.91% | 3.07% | 9.06% | 5.43% | 0.80% |
+| Brier score | 0.006316 | 0.006329 | 0.006312 | 0.006336 | 0.006320 |
+| Log loss | 0.037676 | 0.036780 | 0.036645 | 0.036786 | 0.036658 |
+| Calibration slope | 0.7652 | 0.7647 | 0.9408 | 0.7628 | 0.8264 |
+| ROC AUC | 0.7441 | 0.7441 | 0.7441 | 0.7441 | 0.7441 |
+
+Full-2021 Platt recalibration reduces absolute aggregate prediction error from 43.91% to 0.80%, representing an approximately 98.17% reduction.
+
+The original calibrator underestimates the observed event count by approximately 2,437 events, whereas the full-2021 Platt calibrator overestimates it by approximately 45 events.
+
+The model's discrimination remains unchanged.
+
+#### Cross-Validation
+
+Five-fold stratified loan-level cross-validation was performed on the full 2021 calibration population.
+
+| Metric | Original 2018 Platt | Full 2021 Intercept-only | Full 2021 Platt |
+| --- | ---: | ---: | ---: |
+| Observed events | 15,274 | 15,274 | 15,274 |
+| Expected events | 8,085 | 15,274 | 15,317 |
+| Predicted/actual ratio | 0.5293 | 1.0000 | 1.0028 |
+| Brier score | 0.004193 | 0.004192 | 0.004189 |
+| Log loss | 0.026483 | 0.025779 | 0.025767 |
+| ROC AUC | 0.746444 | 0.746444 | 0.746391 |
+
+The cross-validation results support the stability of the full-data calibration methods within the 2021 population.
+
+This is within-vintage validation rather than independent temporal validation. Frozen model scores and eligible-population rate medians are held fixed across folds.
+
+#### Segment-Level Calibration
+
+Calibration was evaluated across FICO bands, interest-rate bands, origination quarters, and risk deciles.
+
+The following table reports loan-count-weighted absolute calibration error in basis points. Lower values indicate better calibration.
+
+| Grouping | Original 2018 Platt | Full 2021 Intercept-only | Full 2021 Platt |
+| --- | ---: | ---: | ---: |
+| FICO | 28.57 | 22.26 | 22.47 |
+| Interest rate | 27.99 | 19.10 | 15.80 |
+| Origination quarter | 27.97 | 6.91 | 6.24 |
+| Risk decile | 28.61 | 27.38 | 24.64 |
+
+Full-2021 Platt improves weighted calibration error across all four groupings relative to the original calibrator.
+
+The corresponding reductions are approximately:
+
+- FICO: 21.4%.
+- Interest rate: 43.5%.
+- Origination quarter: 77.7%.
+- Risk decile: 13.9%.
+
+Residual segment-level calibration errors remain. Improvements in aggregate calibration do not imply that every borrower segment is accurately calibrated.
+
+![Full-data PD calibration reliability curve](docs/pd_calibration/full_results/reliability_curve.png)
+
+#### Statistical Uncertainty
+
+The sample-based experiment uses 200 bootstrap replicates.
+
+For the full-data experiment, computationally efficient uncertainty estimation combines joint robust sandwich-normal calibration-parameter draws with paired nonparametric test-loan bootstrap sampling.
+
+A total of 200 uncertainty draws were evaluated.
+
+| Method | Predicted/actual ratio | 95% uncertainty interval |
+| --- | ---: | ---: |
+| Original 2018 Platt | 0.5609 | 0.5468–0.5750 |
+| Sample 2021 Intercept-only | 0.9693 | 0.8425–1.1030 |
+| Sample 2021 Platt | 0.9094 | 0.7778–1.0680 |
+| Full 2021 Intercept-only | 1.0543 | 1.0195–1.0825 |
+| Full 2021 Platt | 1.0080 | 0.9764–1.0377 |
+
+The full-2021 Platt method achieves a predicted-to-observed ratio close to one with a substantially narrower estimated uncertainty interval than the sample-based methods, although the uncertainty estimation procedures differ.
+
+Paired uncertainty comparisons support improvements in aggregate calibration error and log loss relative to the original calibrator. However, both full-data methods produce a small increase in Brier score.
+
+The uncertainty estimates are conditional on the frozen XGBoost model, calculated rate medians, and loan-level independence assumptions. They do not capture macroeconomic or vintage-level uncertainty.
+
+#### Expected Credit Loss Impact
+
+The existing June 2023 acquisition-month portfolio was evaluated using the alternative PD calibrators while holding LGD, EAD, liquidation probabilities, and stress scenario assumptions constant.
+
+The existing ECL formulation is retained:
+
+`ECL = PD × P(liquidation | default) × conditional severity × UPB`
+
+| Scenario | Original 2018 Platt | Sample 2021 Intercept-only | Sample 2021 Platt | Full 2021 Intercept-only | Full 2021 Platt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | $8.25M | $14.21M | $12.75M | $15.44M | $14.33M |
+| Adverse | $32.28M | $55.58M | $49.99M | $60.40M | $56.14M |
+| Severe | $91.18M | $157.03M | $141.54M | $170.67M | $158.86M |
+
+For the recommended full-2021 Platt calibrator:
+
+| Scenario | ECL as % of UPB | Increase relative to original |
+| --- | ---: | ---: |
+| Baseline | 0.0467% | 73.62% |
+| Adverse | 0.1829% | 73.95% |
+| Severe | 0.5176% | 74.23% |
+
+These comparisons demonstrate the financial sensitivity of estimated portfolio losses to PD calibration.
+
+The results are model-based expected loss estimates, not validation against realized portfolio losses.
+
+#### Recommended Calibration Method
+
+Full-2021 Platt recalibration is recommended as the primary experimental calibration candidate for portfolio-level probability estimation and ECL analysis because it:
+
+- Uses 3,619,888 eligible loans and 15,274 observed events.
+- Reduces aggregate relative prediction error by approximately 98.17%.
+- Produces a predicted-to-observed ratio of 1.0080.
+- Achieves a 95% uncertainty interval containing one.
+- Improves weighted calibration error across all four segment groupings.
+- Improves log loss relative to the original calibrator.
+- Preserves the original XGBoost model's ROC AUC.
+
+The sample-based Platt method achieves marginally better Brier score, log loss, and calibration slope on the retrospective test. Therefore, the full-data recommendation is based primarily on aggregate portfolio calibration, calibration-population coverage, and reduced estimated parameter uncertainty rather than superiority on every evaluation metric.
+
+The original 2018 calibrator is retained as a baseline. Both sample-based experiments and the full-data intercept-only method are retained for comparison and sensitivity analysis.
+
+#### Implementation and Reproducibility
+
+The temporal recalibration investigation is implemented separately from the original modeling pipeline.
+
+| Script | Purpose |
+| --- | --- |
+| `src/pd_calibration_analysis.py` | Initial calibration diagnostics |
+| `src/pd_historical_calibration.py` | Historical calibration and population drift analysis |
+| `src/pd_sample_recalibration.py` | Sample-based temporal recalibration |
+| `src/pd_recalibration_validation.py` | Sample-based statistical and financial validation |
+| `src/pd_temporal_recalibration.py` | Storage-efficient full-data processing and Platt recalibration |
+| `src/pd_full_recalibration_validation.py` | Full-data calibration comparison, statistical validation, and ECL analysis |
+
+The original modeling data, trained estimators, baseline predictions, and portfolio outputs must be available before running these extensions.
+
+Required source archives:
+
+| Archive | Local path |
+| --- | --- |
+| 2021 Standard annual sample | `data/raw/sample_2021.zip` |
+| 2021 Standard full annual archive | `data/raw_full/historical_data_2021.zip` |
+
+Use matching Freddie Mac data releases across vintages.
+
+Run the historical diagnostics:
+
+```bash
+python -m src.pd_calibration_analysis
+python -m src.pd_historical_calibration
+```
+
+Run the sample-based experiment:
+
+```bash
+python -m src.pd_sample_recalibration
+python -m src.pd_recalibration_validation
+```
+
+Run the full-data experiment:
+
+```bash
+python -u -m src.pd_temporal_recalibration
+python -u -m src.pd_full_recalibration_validation
+```
+
+If the compact full-data calibration dataset and required saved calibration parameters already exist, the validation script can be run without reprocessing the original annual archive.
+
+Preserve existing results before intentionally rerunning data-generation scripts. Do not use the original modeling pipeline's `--force` option unless replacement of existing model and report outputs is intended.
+
+#### Results and Data Handoff
+
+| Path | Contents |
+| --- | --- |
+| `docs/pd_calibration/results/` | Sample-based metrics, uncertainty estimates, calibration parameters, and figures |
+| `docs/pd_calibration/full_results/` | Full-data metrics, uncertainty estimates, segment diagnostics, calibration parameters, and ECL comparisons |
+| `data/recalibration_2021_sample/` | Local sample-based calibration data |
+| `data/recalibration_2021/` | Local compact full-data calibration dataset |
+| `reports/calibration_2021_sample/` | Sample recalibration outputs |
+| `reports/calibration_2021/` | Full-data recalibration outputs |
+
+The compact 43 MiB full-data calibration dataset supports a portable modeling handoff, subject to applicable data access and usage permissions.
+
+Raw archives and loan-level Parquet files are excluded from Git. Aggregate results, calibration coefficients, provenance manifests, scripts, and documentation are retained in the repository.
+
+#### Limitations
+
+- The 2023 test population was previously examined. The reported results are retrospective and do not constitute a new independent temporal test.
+- Residual borrower-segment calibration errors remain despite improved aggregate calibration.
+- The sample-based experiment contains only 173 observed events and uses sample-based rate medians.
+- Full-data cross-validation holds frozen model scores and calculated eligible-population rate medians fixed.
+- Loan-level uncertainty estimates do not capture macroeconomic or vintage-level variation.
+- The target represents 12-month serious delinquency rather than an accounting or regulatory definition of default.
+- Existing eligibility and censoring assumptions remain unchanged.
+- ECL comparisons retain the assumptions and limitations of the original LGD, EAD, liquidation probability, and stress scenario framework.
+- Improved aggregate calibration does not guarantee improved individual-loan probability accuracy.
+
+Independent temporal validation is recommended before operational deployment.
+
+#### Software Validation and Integration Status
+
+The existing project test suite passed all 76 tests during the sample-based recalibration stage.
+
+The full-data processing and validation scripts executed successfully, including five-fold cross-validation, 200 uncertainty draws, and ECL scenario comparisons.
+
+The original XGBoost model, original 2018 calibrator, LGD model, and default modeling pipeline remain unchanged.
+
+Full-2021 Platt recalibration is retained as the recommended experimental extension, pending final software testing and team approval for integration into the default pipeline.
 
 The LGD revision adds mortgage-insurance percentage and removes `default_year`.
 Gross loss and LTV have a positive correlation of 0.061, whereas net severity
