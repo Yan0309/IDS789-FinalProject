@@ -1,0 +1,13 @@
+grouping,method,weighted_abs_error_bps
+fico,2018 Platt,28.573825695199154
+fico,2021 intercept-only,22.26061392084239
+fico,2021 Platt,22.466264029211942
+interest_rate,2018 Platt,27.99306863378228
+interest_rate,2021 intercept-only,19.09983151886596
+interest_rate,2021 Platt,15.804040869303583
+origination_quarter,2018 Platt,27.970340330393558
+origination_quarter,2021 intercept-only,6.910447473155678
+origination_quarter,2021 Platt,6.24300155068937
+risk_decile,2018 Platt,28.60689244136309
+risk_decile,2021 intercept-only,27.38436732967535
+risk_decile,2021 Platt,24.637905268356256

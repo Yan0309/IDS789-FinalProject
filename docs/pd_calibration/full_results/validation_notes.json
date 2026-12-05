@@ -1,0 +1,20 @@
+{
+  "fit_rows": 3619888,
+  "fit_events": 15274,
+  "test_rows": 871192,
+  "test_events": 5549,
+  "data_scope": "full 2021 eligible population; 2021 method labels refer to full data",
+  "test_status": "retrospective, previously inspected; no new independent evaluation",
+  "cross_validation": "stratified loan-level folds; frozen scores and full eligible-population month/term medians fixed",
+  "uncertainty": "joint robust sandwich-normal draws for fitted calibration parameters plus paired nonparametric test-loan bootstrap; not a full refit bootstrap",
+  "uncertainty_draws": 200,
+  "uncertainty_limitations": "independent loans; conditional on frozen model and computed rate medians; no macro/vintage uncertainty",
+  "ecl_scope": "same saved acquisition-month portfolio; fixed LGD, EAD and scenario assumptions; not realized loss validation",
+  "source_sha256": {
+    "data/recalibration_2021/calibration_2021.parquet": "102f944ad507882895eb4d525b54b9741cc5afb4326ea918148f8be737801205",
+    "reports/calibration_2021/platt_2021_parameters.json": "d1df0e6c6109bbc5983cdc16cfef5d94edb4ef24699c82bef8ce55a8da5fd346",
+    "data/recalibration_2021/source_manifest.json": "768b6fe60a3579c80c66c538d7493301e4ed87d9155071eb97752edf68a408f1",
+    "models/pd/variants/B/xgboost.joblib": "ff29abad1ea1de4c19aab5213fb416ed0a86ddea39ac26a3f99182c206eeb6fd",
+    "reports/tables/test_predictions.parquet": "dd40e468999edca40ece027b3a1c57256df0109d9ed7e82560493fc12a8289d2"
+  }
+}

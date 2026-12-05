@@ -1,0 +1,58 @@
+[
+  {
+    "year": 2021,
+    "quarter": 1,
+    "cohort": "2021Q1",
+    "archive": "data/raw_full/historical_data_2021.zip",
+    "archive_bytes": 3471527236,
+    "archive_sha256": "8d92b139b126c594e21f5236b0092e4ee37fd7f5991d8d9ef2ea3304f30e592e",
+    "inner_member": "historical_data_2021Q1.zip",
+    "uncompressed_bytes": {
+      "orig_2021Q1.txt": 152457239,
+      "perf_2021Q1.txt": 7804602588
+    },
+    "code_sha256": "5f29e237909cf82e7824a88002120586865eb1a4bdaac01ee652626a310372ab"
+  },
+  {
+    "year": 2021,
+    "quarter": 2,
+    "cohort": "2021Q2",
+    "archive": "data/raw_full/historical_data_2021.zip",
+    "archive_bytes": 3471527236,
+    "archive_sha256": "8d92b139b126c594e21f5236b0092e4ee37fd7f5991d8d9ef2ea3304f30e592e",
+    "inner_member": "historical_data_2021Q2.zip",
+    "uncompressed_bytes": {
+      "orig_2021Q2.txt": 121379005,
+      "perf_2021Q2.txt": 6003175490
+    },
+    "code_sha256": "5f29e237909cf82e7824a88002120586865eb1a4bdaac01ee652626a310372ab"
+  },
+  {
+    "year": 2021,
+    "quarter": 3,
+    "cohort": "2021Q3",
+    "archive": "data/raw_full/historical_data_2021.zip",
+    "archive_bytes": 3471527236,
+    "archive_sha256": "8d92b139b126c594e21f5236b0092e4ee37fd7f5991d8d9ef2ea3304f30e592e",
+    "inner_member": "historical_data_2021Q3.zip",
+    "uncompressed_bytes": {
+      "orig_2021Q3.txt": 131600725,
+      "perf_2021Q3.txt": 6325358473
+    },
+    "code_sha256": "5f29e237909cf82e7824a88002120586865eb1a4bdaac01ee652626a310372ab"
+  },
+  {
+    "year": 2021,
+    "quarter": 4,
+    "cohort": "2021Q4",
+    "archive": "data/raw_full/historical_data_2021.zip",
+    "archive_bytes": 3471527236,
+    "archive_sha256": "8d92b139b126c594e21f5236b0092e4ee37fd7f5991d8d9ef2ea3304f30e592e",
+    "inner_member": "historical_data_2021Q4.zip",
+    "uncompressed_bytes": {
+      "orig_2021Q4.txt": 109260021,
+      "perf_2021Q4.txt": 5047478977
+    },
+    "code_sha256": "5f29e237909cf82e7824a88002120586865eb1a4bdaac01ee652626a310372ab"
+  }
+]

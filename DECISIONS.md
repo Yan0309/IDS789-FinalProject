@@ -80,3 +80,57 @@ not tracked in Git. The model-ready handoff was extracted from
 - **Back-test limitation:** selected expected defaults are 0.56 times observed
   test defaults. Only 328 test defaults have resolved disclosed losses, so the
   loss comparison is incomplete and is not presented as a cash-flow validation.
+
+
+## Temporal PD Recalibration Decision
+
+**Status:** Recommended experimental extension, pending team approval.
+
+**Problem:** The selected Variant B XGBoost model underpredicts
+the 2023 observed serious-delinquency rate by approximately 43.91%.
+
+**Decision:** Recommend Platt recalibration using the full Freddie Mac
+2021 eligible population while retaining the frozen XGBoost estimator.
+
+**Evidence:**
+
+- Sample-based calibration: 43,676 loans and 173 events.
+- Full-data calibration: 3,619,888 loans and 15,274 events.
+- Full-data calibration dataset compressed to approximately 43 MiB.
+- Predicted-to-observed ratio improved from 0.5609 to 1.0080.
+- Absolute aggregate calibration error reduced by approximately 98.17%.
+- ROC AUC preserved at 0.7441.
+- Weighted calibration error improved across FICO, interest-rate,
+  origination-quarter, and risk-decile groupings.
+- Full-data Platt predicted-to-observed ratio 95% interval:
+  0.9764–1.0377.
+- Baseline ECL increased from $8.25M to $14.33M under unchanged
+  LGD, EAD, and scenario assumptions.
+
+**Alternatives retained:**
+
+- Original 2018 Platt calibration as the baseline.
+- Sample-based 2021 Platt and intercept-only recalibration.
+- Full-data 2021 intercept-only recalibration.
+
+**Trade-offs and limitations:**
+
+Full-data Platt provides the closest aggregate calibration, but
+sample-based Platt has marginally better Brier score, log loss,
+and calibration slope. Residual segment-level errors remain.
+The full-data Brier score slightly worsens relative to the baseline.
+
+The 2023 evaluation is retrospective. Uncertainty estimates are
+conditional on the frozen model and calculated rate medians and do
+not capture macroeconomic or vintage-level uncertainty.
+
+**Implementation:**
+
+Preserve the original training partitions, XGBoost estimator,
+LGD model, and default modeling pipeline. Maintain the recalibration
+implementation as a separate extension until team approval.
+
+Keep loan-level datasets outside Git and retain aggregate results,
+fitted parameters, provenance manifests, and reproducible scripts.
+
+See README.md and docs/pd_calibration/full_results/ for details.
