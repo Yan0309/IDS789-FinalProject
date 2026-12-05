@@ -1,0 +1,10 @@
+{
+  "coefficient": 0.9265373945236206,
+  "intercept": -1.5154200792312622,
+  "platt_positive_slope": true,
+  "intercept_only_shift": 0.5558023020396892,
+  "fit_rows": 43676,
+  "fit_events": 173,
+  "latest_allowed_horizon": "2022-12-01",
+  "test_status": "retrospective"
+}

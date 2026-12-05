@@ -1,0 +1,10 @@
+{
+  "coefficient": 0.9655478000640869,
+  "intercept": -1.2766392230987549,
+  "fit_rows": 3619888,
+  "fit_events": 15274,
+  "latest_allowed_horizon": "2022-12-01",
+  "test_status": "retrospective",
+  "intercept_only_shift": 0.6415916732740792,
+  "scope": "full 2021 eligible population"
+}

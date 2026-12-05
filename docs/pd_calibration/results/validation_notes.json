@@ -1,0 +1,12 @@
+{
+  "fit_rows": 43676,
+  "fit_events": 173,
+  "test_rows": 871192,
+  "test_events": 5549,
+  "bootstrap_requested": 200,
+  "bootstrap_completed": 200,
+  "test_status": "retrospective, previously inspected; no new independent evaluation",
+  "cross_validation": "stratified loan-level folds within 2021; raw scores fixed, not temporal holdout",
+  "bootstrap_limitations": "independent loans; conditional on frozen model and computed sample medians; no macro/vintage uncertainty",
+  "ecl_scope": "same saved acquisition-month portfolio; hold LGD, EAD and stress assumptions fixed; not realized loss validation"
+}
